@@ -338,3 +338,102 @@ def main():
                                 nuevo_nombre=edit_nombre,
                                 nueva_desc=edit_desc,
                                 nuevo_costo=edit_costo,
+                            )
+                            st.success(f"Cambios guardados en la fila {row_key} ({', '.join(cols_act)}).")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error al guardar cambios en cola: {e}")
+
+                st.divider()
+
+                with st.form("form_traspaso_cola"):
+                    col_a, col_b, col_c, col_d = st.columns(4)
+                    with col_a:
+                        categoria = st.selectbox("Categoría (productos.D)", sorted(PREFIJOS_CATEGORIA.keys()), index=3)
+                    with col_b:
+                        utilidad = st.number_input("Utilidad USD (G)", min_value=0.0, value=6.0, step=0.5)
+                    with col_c:
+                        stock = st.text_input("Stock (L)", value="disponible")
+                    with col_d:
+                        etiqueta = st.selectbox("Etiqueta (M)", ["", "nuevo", "oferta", "top"], index=0)
+
+                    col_e, col_f, col_g = st.columns(3)
+                    with col_e:
+                        imagenes_extra = st.text_input("Imágenes extra (O)", value="")
+                    with col_f:
+                        relacionados = st.text_input("Relacionados (Q)", value="")
+                    with col_g:
+                        amazon_link = st.text_input("Amazon link (R)", value="")
+
+                    pass_btn = st.form_submit_button("🚀 Pasar a catálogo (productos)", type="primary")
+
+                if pass_btn:
+                    try:
+                        # Usa siempre el valor actual (ya editado si se guardó antes)
+                        orden_creado, id_creado = traspasar_lote_a_productos(
+                            ws_prod=ws_prod,
+                            ws_cola=ws_cola,
+                            cola_headers=cola_headers,
+                            item=item_sel,
+                            categoria=categoria,
+                            utilidad=utilidad,
+                            stock=stock,
+                            etiqueta=etiqueta,
+                            tasa=tasa_bs,
+                            imagenes_extra=imagenes_extra,
+                            relacionados=relacionados,
+                            amazon_link=amazon_link,
+                            marcar_estado="EN_CATALOGO",
+                        )
+                        st.success(f"Traspasado a `productos` como **{id_creado}** (orden `{orden_creado}`) y marcado como `EN_CATALOGO` en `COLA_PENDIENTE`.")
+                    except Exception as e:
+                        st.error(f"Error al traspasar: {e}")
+
+    with tab_manual:
+        with st.form("form_manual_productos"):
+            nombre_m = st.text_input("Nombre")
+            cat_m = st.selectbox("Categoría", sorted(PREFIJOS_CATEGORIA.keys()), key="cat_m")
+            specs_m = st.text_area("Especificaciones")
+            desc_m = st.text_area("Descripción")
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                costo_m = st.number_input("Costo USD", min_value=0.0, value=10.0, step=0.5)
+            with c2:
+                util_m = st.number_input("Utilidad USD", min_value=0.0, value=6.0, step=0.5)
+            with c3:
+                stock_m = st.text_input("Stock", value="disponible")
+            img_m = st.text_input("URL Imagen principal")
+            submit_m = st.form_submit_button("Guardar directo en productos")
+
+        if submit_m:
+            if not nombre_m.strip():
+                st.warning("El nombre es obligatorio.")
+            else:
+                try:
+                    item_manual = {
+                        "ID_Lote": f"MAN-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                        "Nombre_IA": nombre_m.strip(),
+                        "Specs_IA": specs_m.strip(),
+                        "Desc_IA": desc_m.strip(),
+                        "Costo": costo_m,
+                        "URL_Final": img_m.strip(),
+                    }
+                    orden_creado, id_creado = traspasar_lote_a_productos(
+                        ws_prod=ws_prod,
+                        ws_cola=None,
+                        cola_headers=[],
+                        item=item_manual,
+                        categoria=cat_m,
+                        utilidad=util_m,
+                        stock=stock_m,
+                        etiqueta="",
+                        tasa=tasa_bs,
+                        marcar_estado="EN_CATALOGO",
+                    )
+                    st.success(f"Guardado en `productos` como **{id_creado}** (orden `{orden_creado}`).")
+                except Exception as e:
+                    st.error(f"Error al guardar: {e}")
+
+
+if __name__ == "__main__":
+    main()
