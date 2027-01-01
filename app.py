@@ -1,6 +1,5 @@
 import os
 import re
-import json
 from datetime import datetime
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -19,27 +18,6 @@ SCOPES = [
 SHEET_NAME = os.getenv("EDRUNNERS_SHEET_NAME", "EDRunners")
 HOJA_PRODUCTOS = "productos"
 HOJA_COLA = "COLA_PENDIENTE"
-
-COLUMNAS_PRODUCTOS = [
-    "orden",
-    "id_producto",
-    "nombre",
-    "categoria",
-    "especificaciones",
-    "costo_usd",
-    "utilidad",
-    "precio_detal",
-    "precio_mayor",
-    "precio",
-    "precio_bs",
-    "stock",
-    "etiqueta",
-    "imagen_url",
-    "imagenes_extra",
-    "descripcion",
-    "relacionados",
-    "amazon_link",
-]
 
 PREFIJOS_CATEGORIA = {
     "celular": "CEL",
@@ -91,7 +69,6 @@ def parse_num(val, default=0.0):
     s = str(val).strip().replace("$", "").replace("Bs", "").replace(" ", "")
     if not s:
         return default
-    # Soporta formatos 11.370,00 y 28.112,33 y 18.5
     if "," in s and "." in s:
         if s.rfind(",") > s.rfind("."):
             s = s.replace(".", "").replace(",", ".")
@@ -170,10 +147,31 @@ def leer_cola_con_filas(ws_cola):
     for idx, row in enumerate(valores[1:], start=2):
         if not any(c.strip() for c in row):
             continue
-        item = {headers[i] if i < len(headers) else f"col_{i}": (row[i].strip() if i < len(row) else "") for i in range(max(len(headers), len(row)))}
+        item = {
+            headers[i] if i < len(headers) else f"col_{i}": (row[i].strip() if i < len(row) else "")
+            for i in range(max(len(headers), len(row)))
+        }
         item["_row_num"] = idx
         filas.append(item)
     return headers, filas
+
+
+def actualizar_lote_en_cola(ws_cola, cola_headers, row_num, nuevo_nombre, nueva_desc, nuevo_costo):
+    """Actualiza Nombre_IA, Desc_IA y Costo en la fila correspondiente de COLA_PENDIENTE."""
+    actualizados = []
+    if "Nombre_IA" in cola_headers:
+        col = cola_headers.index("Nombre_IA") + 1
+        ws_cola.update_cell(row_num, col, nuevo_nombre.strip())
+        actualizados.append("Nombre_IA")
+    if "Desc_IA" in cola_headers:
+        col = cola_headers.index("Desc_IA") + 1
+        ws_cola.update_cell(row_num, col, nueva_desc.strip())
+        actualizados.append("Desc_IA")
+    if "Costo" in cola_headers:
+        col = cola_headers.index("Costo") + 1
+        ws_cola.update_cell(row_num, col, round(parse_num(nuevo_costo, default=0.0), 2))
+        actualizados.append("Costo")
+    return actualizados
 
 
 def traspasar_lote_a_productos(
@@ -235,8 +233,7 @@ def traspasar_lote_a_productos(
 
     ws_prod.append_row(fila_productos, value_input_option="USER_ENTERED")
 
-    # Actualiza Estado en COLA_PENDIENTE si existe la columna
-    if "Estado" in cola_headers:
+    if ws_cola is not None and "Estado" in cola_headers:
         col_estado = cola_headers.index("Estado") + 1
         ws_cola.update_cell(item["_row_num"], col_estado, marcar_estado)
 
@@ -297,8 +294,9 @@ def main():
                     f"{f.get('ID_Lote', 'SIN-LOTE')} · {f.get('Nombre_IA') or f.get('Notas_Campo') or 'Sin nombre'} (fila {f['_row_num']})": f
                     for f in filtradas
                 }
-                seleccion_label = st.selectbox("Selecciona el lote a traspasar", list(opciones.keys()))
+                seleccion_label = st.selectbox("Selecciona el lote a editar o traspasar", list(opciones.keys()))
                 item_sel = opciones[seleccion_label]
+                row_key = item_sel["_row_num"]
 
                 img_preview = limpiar_url_imagen(item_sel.get("URL_Final")) or limpiar_url_imagen(item_sel.get("URL_Borrador"))
                 c1, c2 = st.columns([1, 2])
@@ -309,98 +307,34 @@ def main():
                         st.warning("Sin URL de imagen válida en el lote.")
                 with c2:
                     st.write(f"**Estado actual:** `{item_sel.get('Estado', '')}`")
-                    st.write(f"**Costo base:** `{item_sel.get('Costo', '0')}` USD")
                     st.write(f"**Specs IA:** {item_sel.get('Specs_IA', '')}")
-                    st.write(f"**Desc IA:** {item_sel.get('Desc_IA', '')}")
 
-                with st.form("form_traspaso_cola"):
-                    col_a, col_b, col_c, col_d = st.columns(4)
-                    with col_a:
-                        categoria = st.selectbox("Categoría (productos.D)", sorted(PREFIJOS_CATEGORIA.keys()), index=3)
-                    with col_b:
-                        utilidad = st.number_input("Utilidad USD (G)", min_value=0.0, value=6.0, step=0.5)
-                    with col_c:
-                        stock = st.text_input("Stock (L)", value="disponible")
-                    with col_d:
-                        etiqueta = st.selectbox("Etiqueta (M)", ["", "nuevo", "oferta", "top"], index=0)
-
-                    col_e, col_f, col_g = st.columns(3)
-                    with col_e:
-                        imagenes_extra = st.text_input("Imágenes extra (O)", value="")
-                    with col_f:
-                        relacionados = st.text_input("Relacionados (Q)", value="")
-                    with col_g:
-                        amazon_link = st.text_input("Amazon link (R)", value="")
-
-                    pass_btn = st.form_submit_button("🚀 Pasar a catálogo (productos)", type="primary")
-
-                if pass_btn:
-                    try:
-                        orden_creado, id_creado = traspasar_lote_a_productos(
-                            ws_prod=ws_prod,
-                            ws_cola=ws_cola,
-                            cola_headers=cola_headers,
-                            item=item_sel,
-                            categoria=categoria,
-                            utilidad=utilidad,
-                            stock=stock,
-                            etiqueta=etiqueta,
-                            tasa=tasa_bs,
-                            imagenes_extra=imagenes_extra,
-                            relacionados=relacionados,
-                            amazon_link=amazon_link,
-                            marcar_estado="EN_CATALOGO",
+                    # Formulario de edición de Nombre, Descripción y Costo en COLA_PENDIENTE
+                    with st.form(f"form_editar_cola_{row_key}"):
+                        st.subheader("✏️ Editar Nombre, Descripción y Costo")
+                        edit_nombre = st.text_input(
+                            "Nombre (Nombre_IA)",
+                            value=item_sel.get("Nombre_IA") or item_sel.get("Notas_Campo") or "",
                         )
-                        st.success(f"Traspasado a `productos` como **{id_creado}** (orden `{orden_creado}`) y marcado como `EN_CATALOGO` en `COLA_PENDIENTE`.")
-                    except Exception as e:
-                        st.error(f"Error al traspasar: {e}")
+                        edit_desc = st.text_area(
+                            "Descripción (Desc_IA)",
+                            value=item_sel.get("Desc_IA") or item_sel.get("Notas_Campo") or "",
+                            height=110,
+                        )
+                        edit_costo = st.number_input(
+                            "Costo USD (Costo)",
+                            min_value=0.0,
+                            value=float(parse_num(item_sel.get("Costo"), default=0.0)),
+                            step=0.5,
+                        )
+                        guardar_edit_btn = st.form_submit_button("💾 Guardar cambios en cola")
 
-    with tab_manual:
-        with st.form("form_manual_productos"):
-            nombre_m = st.text_input("Nombre")
-            cat_m = st.selectbox("Categoría", sorted(PREFIJOS_CATEGORIA.keys()), key="cat_m")
-            specs_m = st.text_area("Especificaciones")
-            desc_m = st.text_area("Descripción")
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                costo_m = st.number_input("Costo USD", min_value=0.0, value=10.0, step=0.5)
-            with c2:
-                util_m = st.number_input("Utilidad USD", min_value=0.0, value=6.0, step=0.5)
-            with c3:
-                stock_m = st.text_input("Stock", value="disponible")
-            img_m = st.text_input("URL Imagen principal")
-            submit_m = st.form_submit_button("Guardar directo en productos")
-
-        if submit_m:
-            if not nombre_m.strip():
-                st.warning("El nombre es obligatorio.")
-            else:
-                try:
-                    item_manual = {
-                        "ID_Lote": f"MAN-{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                        "Nombre_IA": nombre_m.strip(),
-                        "Specs_IA": specs_m.strip(),
-                        "Desc_IA": desc_m.strip(),
-                        "Costo": costo_m,
-                        "URL_Final": img_m.strip(),
-                    }
-                    orden_creado, id_creado = traspasar_lote_a_productos(
-                        ws_prod=ws_prod,
-                        ws_cola=ws_cola,
-                        cola_headers=[],
-                        item=item_manual,
-                        categoria=cat_m,
-                        utilidad=util_m,
-                        stock=stock_m,
-                        etiqueta="",
-                        tasa=tasa_bs,
-                        marcar_estado="EN_CATALOGO",
-                    )
-                    # Evita tocar COLA_PENDIENTE si vino de captura manual
-                    st.success(f"Guardado en `productos` como **{id_creado}** (orden `{orden_creado}`).")
-                except Exception as e:
-                    st.error(f"Error al guardar: {e}")
-
-
-if __name__ == "__main__":
-    main()
+                    if guardar_edit_btn:
+                        try:
+                            cols_act = actualizar_lote_en_cola(
+                                ws_cola=ws_cola,
+                                cola_headers=cola_headers,
+                                row_num=row_key,
+                                nuevo_nombre=edit_nombre,
+                                nueva_desc=edit_desc,
+                                nuevo_costo=edit_costo,
