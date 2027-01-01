@@ -1,136 +1,406 @@
-import streamlit as st
+import os
+import re
+import json
+from datetime import datetime
+from urllib.parse import urlparse, parse_qs, unquote
+
 import gspread
+import pandas as pd
+import streamlit as st
 from google.oauth2.service_account import Credentials
 
-# ================= CONFIGURACIÓN DE LA PÁGINA =================
-st.set_page_config(page_title="EDRunners-Gestor", page_icon="🛒", layout="wide")
+st.set_page_config(page_title="EDRunners · Capturador y Cola", page_icon="📦", layout="wide")
 
-# ================= CONEXIÓN A GOOGLE SHEETS =================
-@st.cache_resource
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+
+SHEET_NAME = os.getenv("EDRUNNERS_SHEET_NAME", "EDRunners")
+HOJA_PRODUCTOS = "productos"
+HOJA_COLA = "COLA_PENDIENTE"
+
+COLUMNAS_PRODUCTOS = [
+    "orden",
+    "id_producto",
+    "nombre",
+    "categoria",
+    "especificaciones",
+    "costo_usd",
+    "utilidad",
+    "precio_detal",
+    "precio_mayor",
+    "precio",
+    "precio_bs",
+    "stock",
+    "etiqueta",
+    "imagen_url",
+    "imagenes_extra",
+    "descripcion",
+    "relacionados",
+    "amazon_link",
+]
+
+PREFIJOS_CATEGORIA = {
+    "celular": "CEL",
+    "computacion": "COM",
+    "electronica": "ELE",
+    "gaming": "GAM",
+    "tv": "TVX",
+    "camara": "CAM",
+    "faro led": "FAR",
+    "belleza": "BEL",
+    "ventiladores": "VEN",
+    "herramientas": "HER",
+    "bolsos": "BOL",
+    "motocicleta": "MOT",
+    "quincalleria": "QUI",
+    "juguetes": "JUG",
+    "jueguetes": "JUG",
+    "mascaras": "MAS",
+    "hogar": "HOG",
+    "accesorio": "ACC",
+}
+
+
 def conectar_sheets():
-    scope = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive"
-    ]
-    creds_dict = dict(st.secrets["gcp_service_account"])
-    creds = Credentials.from_service_account_info(creds_dict, scopes=scope)
-    client = gspread.authorize(creds)
-    hoja = client.open("EDRunners").worksheet("productos")
-    return hoja
-
-# ✅ EL ERROR ESTABA AQUÍ: Faltaba ejecutar la función y guardarla en la variable 'sheet'
-try:
-    sheet = conectar_sheets()
-except Exception as e:
-    st.error(f"Error de conexión con Google Sheets: {e}")
-    st.stop() # Detiene la app si no hay conexión
-
-# ================= DISEÑO VISUAL =================
-st.markdown("""
-    <style>
-    .main-header { font-size: 2.5rem; color: #10b981; margin-bottom: 0px; }
-    .sub-header { color: #9ca3af; margin-bottom: 20px; }
-    </style>
-""", unsafe_allow_html=True)
-
-st.markdown('<p class="main-header">EDRunners™ Gestor de Inventario</p>', unsafe_allow_html=True)
-st.markdown('<p class="sub-header">Agrega productos directamente a tu base de datos en Google Sheets.</p>', unsafe_allow_html=True)
-
-# ================= FORMULARIO =================
-col1, col2 = st.columns([2, 1])
-
-with col1:
-    st.subheader("📦 Detalles del Producto")
-    
-    with st.form("formulario_producto", clear_on_submit=True):
-        nombre = st.text_input("Nombre del Producto (Ej: Samsung Galaxy A17)")
-        
-        col_cat, col_esp = st.columns(2)
-        with col_cat:
-            categoria = st.selectbox("Categoría", ["celular", "tv", "gaming", "accesorio", "belleza", "ventilador", "faro led", "camara", "electronica", "herramientas", "hogar", "quincalleria", "bolsos", "accesorios", "computacion", "jueguetes", "motocicleta"])
-        with col_esp:
-            especificaciones = st.text_input("Especificaciones cortas (Ej: 128GB / 4GB RAM)")
-            
-        st.markdown("### 💰 Precios y Utilidad")
-        col_costo, col_util, col_detal, col_mayor = st.columns(4)
-        with col_costo:
-            costo = st.number_input("Costo ($)", min_value=0.0, step=0.5)
-        with col_util:
-            utilidad = st.number_input("Utilidad ($)", min_value=0.0, step=0.5)
-        with col_detal:
-            precio_detal_visual = costo + utilidad
-            st.metric("Precio Detal", f"${precio_detal_visual:.2f}")
-        with col_mayor:
-            precio_mayor_visual = precio_detal_visual * 0.9
-            st.metric("Precio Mayor", f"${precio_mayor_visual:.2f}")
-
-        st.markdown("### 📦 Inventario y Multimedia")
-        col_stock, col_etiqueta = st.columns(2)
-        with col_stock:
-            stock = st.selectbox("Stock", ["disponible", "pocas", "agotado"])
-        with col_etiqueta:
-            etiqueta = st.selectbox("Etiqueta Visual", ["", "NUEVO", "OFERTA", "TOP"])
-            
-        imagen_url = st.text_input("URL de la Imagen (Web)")
-        descripcion = st.text_area("Descripción del Producto (Opcional)")
-        relacionados = st.text_input("IDs Relacionados (Opcional - ej: SAM-001, TVB-002)")
-
-        # Botón de envío
-        submit_button = st.form_submit_button("✅ Agregar a Google Sheets")
-
-# ================= LÓGICA DE GUARDADO =================
-if submit_button:
-    if not nombre or not imagen_url:
-        st.warning("⚠️ El nombre y la URL de la imagen son obligatorios.")
+    if "gcp_service_account" in st.secrets:
+        creds_info = dict(st.secrets["gcp_service_account"])
+        creds = Credentials.from_service_account_info(creds_info, scopes=SCOPES)
     else:
-        with st.spinner("Guardando en Google Sheets..."):
-            try:
-                # Calcular la nueva fila
-                col_orden = sheet.col_values(1)
-                productos_reales = [x for x in col_orden[1:] if x != '']
-                nuevo_orden_num = len(productos_reales) + 1
-                fila = nuevo_orden_num + 1
+        creds_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "credentials.json")
+        creds = Credentials.from_service_account_file(creds_path, scopes=SCOPES)
 
-                # ⚠️ NOTA: Usamos fórmulas en inglés (IF, UPPER, ROUND) para que Google Sheets no de error al insertarlas.
-                nueva_fila = [
-                    nuevo_orden_num,
-                    f'=IF(C{fila}=""; ""; UPPER(LEFT(C{fila}; 3)) & "-" & TEXT(A{fila}; "000"))',
-                    nombre,
-                    categoria,
-                    especificaciones,
-                    costo,
-                    utilidad,
-                    f'=F{fila}+G{fila}',
-                    f'=H{fila}*(1-0,10)',
-                    f'=H{fila}',
-                    f'=ROUND(J{fila}*$S$2; 2)', # Asume que la tasa está en S2
-                    stock,
-                    etiqueta,
-                    imagen_url,
-                    "",
-                    descripcion,
-                    relacionados,
-                    ""
-                ]
-                
-                # ✅ Aquí ya existe 'sheet' y no dará error
-                sheet.append_row(nueva_fila, value_input_option='USER_ENTERED')
-                st.success(f"🎉 ¡Producto '{nombre}' agregado exitosamente a la hoja!")
-                st.balloons()
-            except Exception as e:
-                st.error(f"❌ Error al guardar: {e}")
-
-# ================= PANEL DERECHO (VISTA PREVIA) =================
-with col2:
-    st.info("🔗 **Google Sheets Status:** Conectado")
-    st.markdown("---")
-    st.subheader("📋 Últimos 5 productos")
+    client = gspread.authorize(creds)
+    spreadsheet = client.open(SHEET_NAME)
+    ws_prod = spreadsheet.worksheet(HOJA_PRODUCTOS)
     try:
-        registros = sheet.get_all_records()
-        ultimos = registros[-5:] if len(registros) >= 5 else registros
-        for prod in reversed(ultimos):
-            st.markdown(f"**{prod.get('nombre', '')}**")
-            st.caption(f"Costo: ${prod.get('costo_usd', '')} | Detal: ${prod.get('precio', '')} | Stock: {prod.get('stock', '')}")
-            st.markdown("---")
-    except:
-        st.write("No hay datos recientes.")
+        ws_cola = spreadsheet.worksheet(HOJA_COLA)
+    except gspread.WorksheetNotFound:
+        ws_cola = spreadsheet.add_worksheet(title=HOJA_COLA, rows=200, cols=15)
+        ws_cola.append_row([
+            "ID_Lote", "Fecha", "Estado", "Origen_Foto", "URL_Borrador", "URL_Final",
+            "Costo", "Proveedor", "Notas_Campo", "Nombre_IA", "Specs_IA", "Desc_IA"
+        ])
+    return spreadsheet, ws_prod, ws_cola
+
+
+def parse_num(val, default=0.0):
+    if val is None:
+        return default
+    s = str(val).strip().replace("$", "").replace("Bs", "").replace(" ", "")
+    if not s:
+        return default
+    # Soporta formatos 11.370,00 y 28.112,33 y 18.5
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return default
+
+
+def limpiar_url_imagen(url):
+    if not url:
+        return ""
+    u = str(url).strip().rstrip(",")
+    if not u:
+        return ""
+    if "wsrv.nl" in u:
+        parsed = urlparse(u)
+        qs = parse_qs(parsed.query)
+        if "url" in qs and qs["url"]:
+            u = unquote(qs["url"][0]).strip()
+    if u.startswith("http://") or u.startswith("https://"):
+        return u
+    return ""
+
+
+def obtener_tasa_actual(ws_prod, fallback=947.5):
+    try:
+        val = ws_prod.acell("S2").value
+        tasa = parse_num(val, default=0.0)
+        return tasa if tasa > 0 else fallback
+    except Exception:
+        return fallback
+
+
+def siguiente_orden_e_id(ws_prod, categoria):
+    records = ws_prod.get_all_values()
+    max_orden = 0
+    ids_existentes = set()
+
+    for row in records[1:]:
+        if not row:
+            continue
+        orden_val = int(parse_num(row[0] if len(row) > 0 else 0, default=0))
+        if orden_val > max_orden:
+            max_orden = orden_val
+        id_val = (row[1] if len(row) > 1 else "").strip().upper()
+        if id_val:
+            ids_existentes.add(id_val)
+
+    nuevo_orden = max_orden + 1
+    cat_norm = (categoria or "producto").strip().lower()
+    prefijo = PREFIJOS_CATEGORIA.get(cat_norm)
+    if not prefijo:
+        letras = re.sub(r"[^A-Z]", "", cat_norm.upper())[:3]
+        prefijo = letras.ljust(3, "X") if letras else "PRD"
+
+    candidato = f"{prefijo}-{nuevo_orden:03d}"
+    offset = 0
+    while candidato in ids_existentes:
+        offset += 1
+        candidato = f"{prefijo}-{nuevo_orden + offset:03d}"
+
+    return nuevo_orden, candidato
+
+
+def leer_cola_con_filas(ws_cola):
+    valores = ws_cola.get_all_values()
+    if not valores:
+        return [], []
+    headers = [h.strip() for h in valores[0]]
+    filas = []
+    for idx, row in enumerate(valores[1:], start=2):
+        if not any(c.strip() for c in row):
+            continue
+        item = {headers[i] if i < len(headers) else f"col_{i}": (row[i].strip() if i < len(row) else "") for i in range(max(len(headers), len(row)))}
+        item["_row_num"] = idx
+        filas.append(item)
+    return headers, filas
+
+
+def traspasar_lote_a_productos(
+    ws_prod,
+    ws_cola,
+    cola_headers,
+    item,
+    categoria,
+    utilidad,
+    stock,
+    etiqueta,
+    tasa,
+    imagenes_extra="",
+    relacionados="",
+    amazon_link="",
+    marcar_estado="EN_CATALOGO",
+):
+    orden, id_producto = siguiente_orden_e_id(ws_prod, categoria)
+
+    nombre = (item.get("Nombre_IA") or item.get("Notas_Campo") or item.get("ID_Lote") or "Producto EDRunners").strip()
+    especificaciones = (item.get("Specs_IA") or "").strip()
+    descripcion = (item.get("Desc_IA") or item.get("Notas_Campo") or "").strip()
+
+    costo_usd = round(parse_num(item.get("Costo"), default=0.0), 2)
+    util_num = round(parse_num(utilidad, default=0.0), 2)
+    precio_detal = round(costo_usd + util_num, 2)
+    precio_mayor = round(precio_detal * 0.90, 2)
+    precio = precio_detal
+    precio_bs = round(precio * tasa, 2)
+
+    img_final = limpiar_url_imagen(item.get("URL_Final"))
+    img_borrador = limpiar_url_imagen(item.get("URL_Borrador"))
+    imagen_url = img_final or img_borrador
+
+    cat_limpia = (categoria or "electronica").strip().lower()
+    stock_limpio = str(stock).strip().lower() if stock else "disponible"
+    etiqueta_limpia = str(etiqueta).strip().lower()
+
+    fila_productos = [
+        orden,
+        id_producto,
+        nombre,
+        cat_limpia,
+        especificaciones,
+        costo_usd,
+        util_num,
+        precio_detal,
+        precio_mayor,
+        precio,
+        precio_bs,
+        stock_limpio,
+        etiqueta_limpia,
+        imagen_url,
+        imagenes_extra.strip(),
+        descripcion,
+        relacionados.strip(),
+        amazon_link.strip(),
+    ]
+
+    ws_prod.append_row(fila_productos, value_input_option="USER_ENTERED")
+
+    # Actualiza Estado en COLA_PENDIENTE si existe la columna
+    if "Estado" in cola_headers:
+        col_estado = cola_headers.index("Estado") + 1
+        ws_cola.update_cell(item["_row_num"], col_estado, marcar_estado)
+
+    return orden, id_producto
+
+
+def main():
+    st.title("EDRunners · Capturador y Traspaso a Catálogo")
+
+    try:
+        _, ws_prod, ws_cola = conectar_sheets()
+    except Exception as e:
+        st.error(f"Error conectando a Google Sheets: {e}")
+        st.stop()
+
+    tasa_sheet = obtener_tasa_actual(ws_prod, fallback=947.5)
+
+    with st.sidebar:
+        st.header("Configuración")
+        tasa_bs = st.number_input("Tasa Bs / USD", min_value=1.0, value=float(tasa_sheet), step=0.5)
+        st.caption(f"Tasa detectada en productos!S2: {tasa_sheet}")
+
+    tab_cola, tab_manual = st.tabs(["📥 Cola Pendiente → productos", "➕ Captura Manual"])
+
+    with tab_cola:
+        cola_headers, filas_cola = leer_cola_con_filas(ws_cola)
+        if not filas_cola:
+            st.info("No hay registros en COLA_PENDIENTE.")
+        else:
+            estados_disp = sorted({f.get("Estado", "") for f in filas_cola if f.get("Estado", "")})
+            filtro_estado = st.multiselect(
+                "Filtrar por estado",
+                options=estados_disp,
+                default=[e for e in estados_disp if e == "LISTO_PARA_CATALOGO"] or estados_disp,
+            )
+
+            filtradas = [
+                f for f in filas_cola
+                if (not filtro_estado or f.get("Estado", "") in filtro_estado)
+            ]
+
+            df_preview = pd.DataFrame([
+                {
+                    "Fila": f["_row_num"],
+                    "ID_Lote": f.get("ID_Lote", ""),
+                    "Fecha": f.get("Fecha", ""),
+                    "Estado": f.get("Estado", ""),
+                    "Nombre_IA": f.get("Nombre_IA", ""),
+                    "Costo": f.get("Costo", ""),
+                    "URL_Final": f.get("URL_Final", ""),
+                }
+                for f in filtradas
+            ])
+            st.dataframe(df_preview, use_container_width=True, hide_index=True)
+
+            if filtradas:
+                opciones = {
+                    f"{f.get('ID_Lote', 'SIN-LOTE')} · {f.get('Nombre_IA') or f.get('Notas_Campo') or 'Sin nombre'} (fila {f['_row_num']})": f
+                    for f in filtradas
+                }
+                seleccion_label = st.selectbox("Selecciona el lote a traspasar", list(opciones.keys()))
+                item_sel = opciones[seleccion_label]
+
+                img_preview = limpiar_url_imagen(item_sel.get("URL_Final")) or limpiar_url_imagen(item_sel.get("URL_Borrador"))
+                c1, c2 = st.columns([1, 2])
+                with c1:
+                    if img_preview:
+                        st.image(img_preview, use_container_width=True)
+                    else:
+                        st.warning("Sin URL de imagen válida en el lote.")
+                with c2:
+                    st.write(f"**Estado actual:** `{item_sel.get('Estado', '')}`")
+                    st.write(f"**Costo base:** `{item_sel.get('Costo', '0')}` USD")
+                    st.write(f"**Specs IA:** {item_sel.get('Specs_IA', '')}")
+                    st.write(f"**Desc IA:** {item_sel.get('Desc_IA', '')}")
+
+                with st.form("form_traspaso_cola"):
+                    col_a, col_b, col_c, col_d = st.columns(4)
+                    with col_a:
+                        categoria = st.selectbox("Categoría (productos.D)", sorted(PREFIJOS_CATEGORIA.keys()), index=3)
+                    with col_b:
+                        utilidad = st.number_input("Utilidad USD (G)", min_value=0.0, value=6.0, step=0.5)
+                    with col_c:
+                        stock = st.text_input("Stock (L)", value="disponible")
+                    with col_d:
+                        etiqueta = st.selectbox("Etiqueta (M)", ["", "nuevo", "oferta", "top"], index=0)
+
+                    col_e, col_f, col_g = st.columns(3)
+                    with col_e:
+                        imagenes_extra = st.text_input("Imágenes extra (O)", value="")
+                    with col_f:
+                        relacionados = st.text_input("Relacionados (Q)", value="")
+                    with col_g:
+                        amazon_link = st.text_input("Amazon link (R)", value="")
+
+                    pass_btn = st.form_submit_button("🚀 Pasar a catálogo (productos)", type="primary")
+
+                if pass_btn:
+                    try:
+                        orden_creado, id_creado = traspasar_lote_a_productos(
+                            ws_prod=ws_prod,
+                            ws_cola=ws_cola,
+                            cola_headers=cola_headers,
+                            item=item_sel,
+                            categoria=categoria,
+                            utilidad=utilidad,
+                            stock=stock,
+                            etiqueta=etiqueta,
+                            tasa=tasa_bs,
+                            imagenes_extra=imagenes_extra,
+                            relacionados=relacionados,
+                            amazon_link=amazon_link,
+                            marcar_estado="EN_CATALOGO",
+                        )
+                        st.success(f"Traspasado a `productos` como **{id_creado}** (orden `{orden_creado}`) y marcado como `EN_CATALOGO` en `COLA_PENDIENTE`.")
+                    except Exception as e:
+                        st.error(f"Error al traspasar: {e}")
+
+    with tab_manual:
+        with st.form("form_manual_productos"):
+            nombre_m = st.text_input("Nombre")
+            cat_m = st.selectbox("Categoría", sorted(PREFIJOS_CATEGORIA.keys()), key="cat_m")
+            specs_m = st.text_area("Especificaciones")
+            desc_m = st.text_area("Descripción")
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                costo_m = st.number_input("Costo USD", min_value=0.0, value=10.0, step=0.5)
+            with c2:
+                util_m = st.number_input("Utilidad USD", min_value=0.0, value=6.0, step=0.5)
+            with c3:
+                stock_m = st.text_input("Stock", value="disponible")
+            img_m = st.text_input("URL Imagen principal")
+            submit_m = st.form_submit_button("Guardar directo en productos")
+
+        if submit_m:
+            if not nombre_m.strip():
+                st.warning("El nombre es obligatorio.")
+            else:
+                try:
+                    item_manual = {
+                        "ID_Lote": f"MAN-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                        "Nombre_IA": nombre_m.strip(),
+                        "Specs_IA": specs_m.strip(),
+                        "Desc_IA": desc_m.strip(),
+                        "Costo": costo_m,
+                        "URL_Final": img_m.strip(),
+                    }
+                    orden_creado, id_creado = traspasar_lote_a_productos(
+                        ws_prod=ws_prod,
+                        ws_cola=ws_cola,
+                        cola_headers=[],
+                        item=item_manual,
+                        categoria=cat_m,
+                        utilidad=util_m,
+                        stock=stock_m,
+                        etiqueta="",
+                        tasa=tasa_bs,
+                        marcar_estado="EN_CATALOGO",
+                    )
+                    # Evita tocar COLA_PENDIENTE si vino de captura manual
+                    st.success(f"Guardado en `productos` como **{id_creado}** (orden `{orden_creado}`).")
+                except Exception as e:
+                    st.error(f"Error al guardar: {e}")
+
+
+if __name__ == "__main__":
+    main()
